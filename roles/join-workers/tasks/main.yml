@@ -1,0 +1,35 @@
+---
+# tasks file for join-workers - fully automatic & reliable
+
+- name: Copy join command from Ansible controller to this worker
+  copy:
+    src: /tmp/k8s-join-command.txt
+    dest: /tmp/k8s-join-command.txt
+    mode: '0644'
+  delegate_to: localhost   # pull from controller machine
+  run_once: true           # only copy once, even with multiple workers
+
+- name: Read the join command on the worker
+  set_fact:
+    cluster_join_command: "{{ lookup('file', '/tmp/k8s-join-command.txt') | trim }}"
+
+- name: Check if the worker is already joined
+  stat:
+    path: /etc/kubernetes/kubelet.conf
+  register: joined
+
+- name: Join the cluster if not already joined
+  command: "{{ cluster_join_command }} --cri-socket unix:///run/containerd/containerd.sock"
+  when: not joined.stat.exists
+  changed_when: false
+  register: join_result
+  ignore_errors: true   # idempotent - safe to re-run
+
+- name: Clean up temporary join command file on worker
+  file:
+    path: /tmp/k8s-join-command.txt
+    state: absent
+
+- name: Debug join result (for troubleshooting)
+  debug:
+    msg: "Join result: {{ join_result.stdout | default('Already joined or skipped') }}"

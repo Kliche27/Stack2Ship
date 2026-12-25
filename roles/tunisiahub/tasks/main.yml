@@ -1,0 +1,159 @@
+# tasks file for tunisiahub
+# Déploie : secrets → mysql → ai → backend → frontend
+
+# ─────────────────────────────────────────────────────────────────
+# SECRETS
+# ─────────────────────────────────────────────────────────────────
+- name: Copy secrets manifests
+  ansible.builtin.copy:
+    src: "secrets/{{ item }}"
+    dest: "/tmp/{{ item }}"
+    mode: '0600'
+  loop:
+    - app-secret.yaml
+    - mysql-secret.yaml
+  become: false
+
+- name: Apply secrets
+  ansible.builtin.command: "kubectl apply -f /tmp/{{ item }}"
+  loop:
+    - app-secret.yaml
+    - mysql-secret.yaml
+  become: false
+  environment:
+    KUBECONFIG: /home/ubuntu/.kube/config
+  register: secrets_apply
+  changed_when: "'created' in secrets_apply.stdout or 'configured' in secrets_apply.stdout"
+
+# ─────────────────────────────────────────────────────────────────
+# MYSQL
+# ─────────────────────────────────────────────────────────────────
+- name: Copy MySQL manifests
+  ansible.builtin.copy:
+    src: "mysql/{{ item }}"
+    dest: "/tmp/mysql-{{ item }}"
+    mode: '0644'
+  loop:
+    - configmap.yaml
+    - initdb-configmap.yaml
+    - deployment.yaml
+    - service.yaml
+  become: false
+
+- name: Delete existing MySQL PVC if present (to allow recreation)
+  ansible.builtin.command: kubectl delete pvc mysql-pvc --ignore-not-found=true
+  become: false
+  environment:
+    KUBECONFIG: /home/ubuntu/.kube/config
+  changed_when: false
+
+- name: Apply MySQL manifests (configmap → initdb → deployment → service)
+  ansible.builtin.command: "kubectl apply -f /tmp/mysql-{{ item }}"
+  loop:
+    - configmap.yaml
+    - initdb-configmap.yaml
+    - deployment.yaml
+    - service.yaml
+  become: false
+  environment:
+    KUBECONFIG: /home/ubuntu/.kube/config
+  register: mysql_apply
+  changed_when: "'created' in mysql_apply.stdout or 'configured' in mysql_apply.stdout"
+
+- name: Wait for MySQL pod to be ready
+  ansible.builtin.command: >
+    kubectl wait --for=condition=ready pod
+    --selector=app=mysql
+    --timeout=120s
+  become: false
+  environment:
+    KUBECONFIG: /home/ubuntu/.kube/config
+  register: mysql_wait
+  changed_when: false
+  retries: 3
+  delay: 15
+
+# ─────────────────────────────────────────────────────────────────
+# BACKEND
+# ─────────────────────────────────────────────────────────────────
+- name: Copy backend manifests
+  ansible.builtin.copy:
+    src: "backend/{{ item }}"
+    dest: "/tmp/backend-{{ item }}"
+    mode: '0644'
+  loop:
+    - configmap.yaml
+    - deployment.yaml
+    - service.yaml
+    - hpa.yaml
+  become: false
+
+- name: Apply backend manifests
+  ansible.builtin.command: "kubectl apply -f /tmp/backend-{{ item }}"
+  loop:
+    - configmap.yaml
+    - deployment.yaml
+    - service.yaml
+    - hpa.yaml
+  become: false
+  environment:
+    KUBECONFIG: /home/ubuntu/.kube/config
+  register: backend_apply
+  changed_when: "'created' in backend_apply.stdout or 'configured' in backend_apply.stdout"
+
+# ─────────────────────────────────────────────────────────────────
+# FRONTEND
+# ─────────────────────────────────────────────────────────────────
+- name: Copy frontend manifests
+  ansible.builtin.copy:
+    src: "frontend/{{ item }}"
+    dest: "/tmp/frontend-{{ item }}"
+    mode: '0644'
+  loop:
+    - configmap.yaml
+    - deployment.yaml
+    - service.yaml
+  become: false
+
+- name: Apply frontend manifests
+  ansible.builtin.command: "kubectl apply -f /tmp/frontend-{{ item }}"
+  loop:
+    - configmap.yaml
+    - deployment.yaml
+    - service.yaml
+  become: false
+  environment:
+    KUBECONFIG: /home/ubuntu/.kube/config
+  register: frontend_apply
+  changed_when: "'created' in frontend_apply.stdout or 'configured' in frontend_apply.stdout"
+
+# ─────────────────────────────────────────────────────────────────
+# VÉRIFICATION FINALE
+# ─────────────────────────────────────────────────────────────────
+- name: Wait for all app pods to be ready
+  ansible.builtin.command: >
+    kubectl wait --for=condition=ready pod
+    --selector=app={{ item }}
+    --timeout=120s
+  loop:
+    - mysql
+    - backend
+    - frontend
+  become: false
+  environment:
+    KUBECONFIG: /home/ubuntu/.kube/config
+  register: pods_wait
+  changed_when: false
+  ignore_errors: true
+
+- name: Show all pods status
+  ansible.builtin.command: kubectl get pods -o wide
+  become: false
+  environment:
+    KUBECONFIG: /home/ubuntu/.kube/config
+  register: pods_status
+  changed_when: false
+
+- name: Print pods status
+  ansible.builtin.debug:
+    msg: "{{ pods_status.stdout_lines }}"

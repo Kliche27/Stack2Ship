@@ -1,0 +1,11 @@
+---
+# tasks file for master-init
+- name: Check if cluster already initialized
+  stat:
+    path: /etc/kubernetes/admin.conf
+  register: cluster_init
+
+- name: Init Kubernetes cluster (only once)
+  command: kubeadm init --pod-network-cidr=10.244.0.0/16
+  when: not cluster_init.stat.exists
+

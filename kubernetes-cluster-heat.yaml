@@ -1,0 +1,171 @@
+heat_template_version: 2021-04-16
+
+description: >
+  Heat template to create a Kubernetes cluster with 3 instances with dynamic IPs:
+  - master-sirine on sirine-virtual-machine
+  - worker-alaa on klichealaa-virtual-machine
+  - worker-nawel on naweldorrije-virtual-machine
+
+parameters:
+  key_name:
+    type: string
+    description: Name of keypair to assign to servers
+    default: mykey
+
+  image:
+    type: string
+    description: Name of image to use for servers
+    default: Ubuntu-22.04
+
+  flavor:
+    type: string
+    description: Flavor to use for servers
+    default: my-medium-flavor
+
+  network:
+    type: string
+    description: Network name or ID
+    default: provider
+
+  security_group:
+    type: string
+    description: Security group ID or name to assign to instances
+    default: c1eb68a6-ba56-4c90-9776-95342bcd65cd
+
+  volume_size:
+    type: number
+    description: Size of the volume in GB
+    default: 5
+
+resources:
+  # Master instance - dynamic IP
+  master_sirine_port:
+    type: OS::Neutron::Port
+    properties:
+      network: { get_param: network }
+      security_groups:
+        - { get_param: security_group }
+
+  master_sirine:
+    type: OS::Nova::Server
+    properties:
+      name: master-sirine
+      image: { get_param: image }
+      flavor: { get_param: flavor }
+      key_name: { get_param: key_name }
+      networks:
+        - port: { get_resource: master_sirine_port }
+      scheduler_hints:
+        force_hosts:
+          - sirine-virtual-machine
+
+  master_sirine_volume:
+    type: OS::Cinder::Volume
+    properties:
+      size: { get_param: volume_size }
+      image: { get_param: image }
+
+  master_sirine_volume_attachment:
+    type: OS::Cinder::VolumeAttachment
+    properties:
+      instance_uuid: { get_resource: master_sirine }
+      volume_id: { get_resource: master_sirine_volume }
+
+  # Worker 1 - Alaa - dynamic IP
+  worker_alaa_port:
+    type: OS::Neutron::Port
+    properties:
+      network: { get_param: network }
+      security_groups:
+        - { get_param: security_group }
+
+  worker_alaa:
+    type: OS::Nova::Server
+    properties:
+      name: worker-alaa
+      image: { get_param: image }
+      flavor: { get_param: flavor }
+      key_name: { get_param: key_name }
+      networks:
+        - port: { get_resource: worker_alaa_port }
+      scheduler_hints:
+        force_hosts:
+          - klichealaa-virtual-machine
+
+  worker_alaa_volume:
+    type: OS::Cinder::Volume
+    properties:
+      size: { get_param: volume_size }
+      image: { get_param: image }
+
+  worker_alaa_volume_attachment:
+    type: OS::Cinder::VolumeAttachment
+    properties:
+      instance_uuid: { get_resource: worker_alaa }
+      volume_id: { get_resource: worker_alaa_volume }
+
+  # Worker 2 - Nawel - dynamic IP
+  worker_nawel_port:
+    type: OS::Neutron::Port
+    properties:
+      network: { get_param: network }
+      security_groups:
+        - { get_param: security_group }
+
+  worker_nawel:
+    type: OS::Nova::Server
+    properties:
+      name: worker-nawel
+      image: { get_param: image }
+      flavor: { get_param: flavor }
+      key_name: { get_param: key_name }
+      networks:
+        - port: { get_resource: worker_nawel_port }
+      scheduler_hints:
+        force_hosts:
+          - naweldorrije-virtual-machine
+
+  worker_nawel_volume:
+    type: OS::Cinder::Volume
+    properties:
+      size: { get_param: volume_size }
+      image: { get_param: image }
+
+  worker_nawel_volume_attachment:
+    type: OS::Cinder::VolumeAttachment
+    properties:
+      instance_uuid: { get_resource: worker_nawel }
+      volume_id: { get_resource: worker_nawel_volume }
+
+outputs:
+  master_sirine_ip:
+    description: IP address of master-sirine
+    value: { get_attr: [master_sirine, first_address] }
+
+  worker_alaa_ip:
+    description: IP address of worker-alaa
+    value: { get_attr: [worker_alaa, first_address] }
+
+  worker_nawel_ip:
+    description: IP address of worker-nawel
+    value: { get_attr: [worker_nawel, first_address] }
+
+  all_ips:
+    description: All instance IPs in order (master, worker1, worker2)
+    value:
+      str_replace:
+        template: "MASTER_IP,WORKER1_IP,WORKER2_IP"
+        params:
+          MASTER_IP: { get_attr: [master_sirine, first_address] }
+          WORKER1_IP: { get_attr: [worker_alaa, first_address] }
+          WORKER2_IP: { get_attr: [worker_nawel, first_address] }
+
+  instance_ids:
+    description: Instance IDs
+    value:
+      master: { get_resource: master_sirine }
+      worker1: { get_resource: worker_alaa }
+      worker2: { get_resource: worker_nawel }
+
+
+

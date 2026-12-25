@@ -1,0 +1,48 @@
+- name: Copy ngrok manifest (Secret + Deployment + Dashboard Service)
+  ansible.builtin.copy:
+    src: ngrok.yaml
+    dest: /tmp/ngrok.yaml
+    mode: '0644'
+  become: false
+
+- name: Apply ngrok manifest
+  ansible.builtin.command: kubectl apply -f /tmp/ngrok.yaml
+  become: false
+  environment:
+    KUBECONFIG: /home/ubuntu/.kube/config
+  register: ngrok_apply
+  changed_when: "'created' in ngrok_apply.stdout or 'configured' in ngrok_apply.stdout"
+
+- name: Wait for ngrok pod to be ready
+  ansible.builtin.command: >
+    kubectl wait --namespace default
+    --for=condition=ready pod
+    --selector=app=ngrok
+    --timeout=60s
+  become: false
+  environment:
+    KUBECONFIG: /home/ubuntu/.kube/config
+  register: ngrok_wait
+  changed_when: false
+  retries: 3
+  delay: 10
+
+- name: Get ngrok public URL from logs
+  ansible.builtin.command: >
+    kubectl logs -l app=ngrok --tail=50
+  become: false
+  environment:
+    KUBECONFIG: /home/ubuntu/.kube/config
+  register: ngrok_logs
+  changed_when: false
+  retries: 5
+  delay: 5
+  until: "'url=' in ngrok_logs.stdout or 'https://' in ngrok_logs.stdout"
+
+- name: Show ngrok public URL
+  ansible.builtin.debug:
+    msg: |
+      ✅ ngrok déployé !
+      Logs : {{ ngrok_logs.stdout_lines | select('search', 'url=') | list }}
+      Dashboard : kubectl port-forward svc/ngrok-dashboard 4040:4040 → http://localhost:4040
+

@@ -1,0 +1,69 @@
+---
+# ─────────────────────────────────────────────────────────────────
+# PHASE 1 — Bootstrap K8s sur tous les noeuds (master + workers)
+# ─────────────────────────────────────────────────────────────────
+- hosts: all
+  become: yes
+  roles:
+    - prereqs
+    - containerd
+    - kubernetes
+
+# ─────────────────────────────────────────────────────────────────
+# PHASE 2 — Initialisation du master + réseau + apps de base
+# ─────────────────────────────────────────────────────────────────
+- hosts: master
+  become: yes
+  roles:
+    - master-init
+    - kubeconfig
+    - calico
+    - apps
+
+  tasks:
+    - name: Generate join command
+      command: kubeadm token create --print-join-command
+      register: join_cmd
+      changed_when: false
+
+    - name: Save join command to local file
+      local_action:
+        module: copy
+        content: "{{ join_cmd.stdout_lines[0] }}"
+        dest: /tmp/k8s-join-command.txt
+      become: false
+
+# ─────────────────────────────────────────────────────────────────
+# PHASE 3 — Rejoindre les workers au cluster
+# ─────────────────────────────────────────────────────────────────
+- hosts: workers
+  become: yes
+  roles:
+    - join-workers
+
+# ─────────────────────────────────────────────────────────────────
+# PHASE 4 — Networking : MetalLB + Nginx Ingress
+# ─────────────────────────────────────────────────────────────────
+- hosts: master
+  become: yes
+  roles:
+    - metallb
+    - ingress
+
+# ─────────────────────────────────────────────────────────────────
+# PHASE 5 — Déploiement de l'application TunisiaHub
+#           secrets → mysql → ai → backend → frontend
+# ─────────────────────────────────────────────────────────────────
+- hosts: master
+  become: yes
+  roles:
+    - tunisiahub
+
+# ─────────────────────────────────────────────────────────────────
+# PHASE 6 — Tunnel public ngrok
+# ─────────────────────────────────────────────────────────────────
+- hosts: master
+  become: yes
+  roles:
+    - ngrok
+

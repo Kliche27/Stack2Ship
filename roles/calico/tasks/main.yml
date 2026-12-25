@@ -1,0 +1,241 @@
+---
+# tasks file for calico - Fixed for 10.244.0.0/16 with VXLAN (no BGP/BIRD)
+- name: Check Calico DaemonSet status
+  command: kubectl get daemonset calico-node -n kube-system -o json
+  register: calico_ds_json
+  become: true
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  changed_when: false
+  failed_when: calico_ds_json.rc not in [0, 1]
+
+- name: Download Calico manifest if missing
+  get_url:
+    url: https://raw.githubusercontent.com/projectcalico/calico/v3.31.3/manifests/calico.yaml
+    dest: /tmp/calico-original.yaml
+    mode: '0644'
+  when: calico_ds_json.stdout == "" or calico_ds_json.stdout == "{}"
+
+- name: Configure Calico for VXLAN without BGP
+  shell: |
+    cp /tmp/calico-original.yaml /tmp/calico-vxlan.yaml
+    
+    # Set networking backend to VXLAN (disables BGP)
+    sed -i 's/# - name: CALICO_NETWORKING_BACKEND/- name: CALICO_NETWORKING_BACKEND/' /tmp/calico-vxlan.yaml
+    sed -i '/CALICO_NETWORKING_BACKEND/a\              value: "vxlan"' /tmp/calico-vxlan.yaml
+    
+    # Set correct pod CIDR
+    sed -i 's/# - name: CALICO_IPV4POOL_CIDR/- name: CALICO_IPV4POOL_CIDR/' /tmp/calico-vxlan.yaml
+    sed -i 's/#   value: "192.168.0.0\/16"/  value: "10.244.0.0\/16"/' /tmp/calico-vxlan.yaml
+    
+    # Disable IPIP
+    sed -i 's/# - name: CALICO_IPV4POOL_IPIP/- name: CALICO_IPV4POOL_IPIP/' /tmp/calico-vxlan.yaml
+    sed -i '/CALICO_IPV4POOL_IPIP/a\              value: "Never"' /tmp/calico-vxlan.yaml
+    
+    # Enable VXLAN
+    sed -i '/value: "Never"/a\            - name: CALICO_IPV4POOL_VXLAN\n              value: "Always"' /tmp/calico-vxlan.yaml
+    
+    # CRITICAL FIX: Remove bird-live from liveness probe
+    sed -i 's/-bird-live//' /tmp/calico-vxlan.yaml
+    
+    # CRITICAL FIX: Remove bird-ready from readiness probe  
+    sed -i 's/-bird-ready//' /tmp/calico-vxlan.yaml
+  args:
+    executable: /bin/bash
+  when: calico_ds_json.stdout == "" or calico_ds_json.stdout == "{}"
+
+- name: Install Calico with VXLAN configuration
+  command: kubectl apply -f /tmp/calico-vxlan.yaml --validate=false
+  become: true
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  when: calico_ds_json.stdout == "" or calico_ds_json.stdout == "{}"
+  register: calico_install
+
+- name: Wait for Calico CRDs to be available
+  shell: kubectl get crd ippools.crd.projectcalico.org
+  become: true
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  register: crd_check
+  until: crd_check.rc == 0
+  retries: 30
+  delay: 10
+  changed_when: false
+
+- name: Wait for CRDs to be fully ready
+  pause:
+    seconds: 15
+
+- name: Check current IP pool configuration
+  command: kubectl get ippools.crd.projectcalico.org default-ipv4-ippool -o yaml
+  become: true
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  register: current_ippool
+  changed_when: false
+  failed_when: false
+
+- name: Delete wrong IP pool if exists
+  command: kubectl delete ippools.crd.projectcalico.org default-ipv4-ippool
+  become: true
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  when: 
+    - current_ippool.rc == 0
+    - "'192.168' in current_ippool.stdout or 'ipipMode: Always' in current_ippool.stdout"
+  register: pool_deleted
+  ignore_errors: true
+
+- name: Wait after deleting pool
+  pause:
+    seconds: 10
+  when: pool_deleted.changed | default(false)
+
+- name: Create correct IP pool with VXLAN
+  shell: |
+    cat <<'EOFPOOL' | kubectl apply -f -
+    apiVersion: crd.projectcalico.org/v1
+    kind: IPPool
+    metadata:
+      name: default-ipv4-ippool
+    spec:
+      cidr: 10.244.0.0/16
+      ipipMode: Never
+      vxlanMode: Always
+      natOutgoing: true
+      blockSize: 26
+      nodeSelector: all()
+    EOFPOOL
+  become: true
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  when: pool_deleted.changed | default(false) or current_ippool.rc != 0
+  register: pool_created
+
+- name: Ensure VXLAN backend is set on DaemonSet
+  command: kubectl set env daemonset/calico-node -n kube-system CALICO_NETWORKING_BACKEND=vxlan
+  become: true
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  ignore_errors: true
+
+- name: Patch DaemonSet to remove BIRD from probes if needed
+  shell: |
+    # Check if bird is in probes
+    if kubectl get daemonset calico-node -n kube-system -o yaml | grep -q "bird-live"; then
+      kubectl patch daemonset calico-node -n kube-system --type=json -p='[
+        {
+          "op": "replace",
+          "path": "/spec/template/spec/containers/0/livenessProbe/exec/command",
+          "value": ["/bin/calico-node", "-felix-live"]
+        },
+        {
+          "op": "replace",
+          "path": "/spec/template/spec/containers/0/readinessProbe/exec/command",
+          "value": ["/bin/calico-node", "-felix-ready"]
+        }
+      ]'
+      echo "Patched probes to remove BIRD checks"
+    else
+      echo "Probes already correct"
+    fi
+  become: true
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  register: probe_patch
+  changed_when: "'Patched probes' in probe_patch.stdout"
+
+- name: Always ensure Calico tolerates control-plane taint
+  command: >
+    kubectl patch daemonset calico-node -n kube-system --type=json 
+    -p='[{"op": "add", "path": "/spec/template/spec/tolerations/-", 
+    "value": {"key":"node-role.kubernetes.io/control-plane","operator":"Exists","effect":"NoSchedule"}}]'
+  become: true
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  ignore_errors: true
+
+- name: Restart Calico if changes were made
+  command: kubectl rollout restart daemonset/calico-node -n kube-system
+  become: true
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  when: pool_created.changed | default(false) or probe_patch.changed | default(false) or calico_install.changed | default(false)
+
+- name: Wait for Calico to stabilize
+  pause:
+    seconds: 60
+  when: pool_created.changed | default(false) or probe_patch.changed | default(false) or calico_install.changed | default(false)
+
+- name: Wait for Calico nodes to be ready (up to 10 minutes)
+  shell: |
+    for i in {1..60}; do
+      READY=$(kubectl get pods -n kube-system -l k8s-app=calico-node --no-headers 2>/dev/null | grep -c "1/1.*Running" || echo 0)
+      DESIRED=$(kubectl get daemonset calico-node -n kube-system -o jsonpath='{.status.desiredNumberScheduled}' 2>/dev/null || echo 0)
+      echo "Attempt $i: $READY/$DESIRED Calico pods ready"
+      if [ "$READY" -ge 1 ] && [ "$READY" -eq "$DESIRED" ]; then
+        echo "All Calico pods ready!"
+        exit 0
+      fi
+      sleep 10
+    done
+    echo "Warning: Not all Calico pods ready after 10 minutes"
+    exit 0
+  become: true
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  register: calico_wait
+  changed_when: false
+
+- name: Display Calico wait result
+  debug:
+    msg: "{{ calico_wait.stdout_lines }}"
+
+- name: Get current number of ready Calico pods
+  command: kubectl get daemonset calico-node -n kube-system -o jsonpath='{.status.numberReady}'
+  register: ready_count
+  become: true
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  changed_when: false
+  failed_when: false
+
+- name: Get desired number of Calico pods
+  command: kubectl get daemonset calico-node -n kube-system -o jsonpath='{.status.desiredNumberScheduled}'
+  register: desired_count
+  become: true
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  changed_when: false
+  failed_when: false
+
+- name: Debug Calico readiness status
+  debug:
+    msg: "Calico-node ready: {{ ready_count.stdout | default('0') }} / {{ desired_count.stdout | default('unknown') }} pods"
+
+- name: Show Calico pod status
+  command: kubectl get pods -n kube-system -l k8s-app=calico-node -o wide
+  become: true
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  register: calico_pods
+  changed_when: false
+
+- name: Display Calico pod status
+  debug:
+    msg: "{{ calico_pods.stdout_lines }}"
+
+- name: Verify IP pool configuration
+  command: kubectl get ippools.crd.projectcalico.org default-ipv4-ippool -o yaml
+  become: true
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  register: final_ippool
+  changed_when: false
+  failed_when: false
+
+- name: Display IP pool config summary
+  debug:
+    msg: "{{ final_ippool.stdout_lines | select('search', 'cidr|ipipMode|vxlanMode') | list }}"
+  when: final_ippool.rc == 0

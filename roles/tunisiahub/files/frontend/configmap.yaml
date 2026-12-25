@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: frontend-config
+data:
+  FRONTEND_PORT: "4000"
+ # BACKEND_BASE_URL: "http://backend-service:8089"
+  BACKEND_BASE_URL: ""

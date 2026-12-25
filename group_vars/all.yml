@@ -1,0 +1,4 @@
+# global variables
+k8s_version: "1.29.15"
+pod_network_cidr: "10.244.0.0/16"
+

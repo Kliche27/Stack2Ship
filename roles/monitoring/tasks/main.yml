@@ -1,0 +1,590 @@
+---
+# roles/monitoring/tasks/main.yml
+# Monitoring stack: Prometheus + Alertmanager (Gmail) + Grafana
+
+- name: Install Helm 3 if missing
+  shell: |
+    if ! command -v helm &> /dev/null; then
+      curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+    fi
+  args:
+    executable: /bin/bash
+  changed_when: false
+
+- name: Add Grafana repo
+  command: helm repo add grafana https://grafana.github.io/helm-charts --force-update
+  changed_when: false
+  environment:
+    KUBECONFIG: /home/ubuntu/.kube/config
+
+- name: Add prometheus-community repo
+  command: helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update
+  changed_when: false
+  environment:
+    KUBECONFIG: /home/ubuntu/.kube/config
+
+- name: Update Helm repos
+  command: helm repo update
+  changed_when: false
+  environment:
+    KUBECONFIG: /home/ubuntu/.kube/config
+
+- name: Create monitoring namespace
+  shell: kubectl create namespace monitoring --dry-run=client -o yaml | kubectl apply -f -
+  changed_when: false
+  environment:
+    KUBECONFIG: /home/ubuntu/.kube/config
+
+# -----------------------------
+# HELM LOCK CLEANUP
+# -----------------------------
+
+- name: Clear any pending Helm lock for prometheus
+  shell: |
+    SECRET=$(kubectl -n monitoring get secrets \
+      -l owner=helm,name=prometheus \
+      --kubeconfig /home/ubuntu/.kube/config \
+      -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.labels.status}{"\n"}{end}' \
+      2>/dev/null \
+      | grep -E 'pending-install|pending-upgrade|pending-rollback' \
+      | awk '{print $1}')
+    if [ -n "$SECRET" ]; then
+      echo "Removing Helm lock: $SECRET"
+      kubectl -n monitoring delete secret "$SECRET" \
+        --kubeconfig /home/ubuntu/.kube/config
+    else
+      echo "No Helm lock found"
+    fi
+  register: helm_lock_prometheus
+  changed_when: "'Removing Helm lock' in helm_lock_prometheus.stdout"
+  environment:
+    KUBECONFIG: /home/ubuntu/.kube/config
+
+- name: Clear any pending Helm lock for grafana
+  shell: |
+    SECRET=$(kubectl -n monitoring get secrets \
+      -l owner=helm,name=grafana \
+      --kubeconfig /home/ubuntu/.kube/config \
+      -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.labels.status}{"\n"}{end}' \
+      2>/dev/null \
+      | grep -E 'pending-install|pending-upgrade|pending-rollback' \
+      | awk '{print $1}')
+    if [ -n "$SECRET" ]; then
+      echo "Removing Helm lock: $SECRET"
+      kubectl -n monitoring delete secret "$SECRET" \
+        --kubeconfig /home/ubuntu/.kube/config
+    else
+      echo "No Helm lock found"
+    fi
+  register: helm_lock_grafana
+  changed_when: "'Removing Helm lock' in helm_lock_grafana.stdout"
+  environment:
+    KUBECONFIG: /home/ubuntu/.kube/config
+
+# -----------------------------
+# CLEANUP: remove old alertmanager StatefulSet/PVC if present
+# (idempotent - safe to run even if already clean)
+# -----------------------------
+
+- name: Remove old alertmanager StatefulSet if exists
+  shell: |
+    if kubectl -n monitoring get statefulset prometheus-alertmanager \
+      --kubeconfig /home/ubuntu/.kube/config 2>/dev/null; then
+      kubectl -n monitoring delete statefulset prometheus-alertmanager \
+        --kubeconfig /home/ubuntu/.kube/config
+      echo "Deleted old StatefulSet"
+    else
+      echo "No old StatefulSet found"
+    fi
+  register: cleanup_sts
+  changed_when: "'Deleted' in cleanup_sts.stdout"
+  environment:
+    KUBECONFIG: /home/ubuntu/.kube/config
+
+- name: Remove old alertmanager PVC if exists
+  shell: |
+    if kubectl -n monitoring get pvc storage-prometheus-alertmanager-0 \
+      --kubeconfig /home/ubuntu/.kube/config 2>/dev/null; then
+      kubectl -n monitoring delete pvc storage-prometheus-alertmanager-0 \
+        --kubeconfig /home/ubuntu/.kube/config
+      echo "Deleted old PVC"
+    else
+      echo "No old PVC found"
+    fi
+  register: cleanup_pvc
+  changed_when: "'Deleted' in cleanup_pvc.stdout"
+  environment:
+    KUBECONFIG: /home/ubuntu/.kube/config
+
+# -----------------------------
+# PROMETHEUS (alertmanager subchart disabled)
+# -----------------------------
+
+- name: Copy prometheus-values.yaml to master node
+  ansible.builtin.copy:
+    src: prometheus-values.yaml
+    dest: /tmp/prometheus-values.yaml
+    mode: '0644'
+
+- name: Deploy or upgrade Prometheus
+  ansible.builtin.command: >-
+    helm upgrade --install prometheus prometheus-community/prometheus
+    --namespace monitoring
+    --create-namespace
+    --kubeconfig /home/ubuntu/.kube/config
+    --values /tmp/prometheus-values.yaml
+    --wait
+    --timeout=10m
+  register: helm_prometheus
+  changed_when: helm_prometheus.rc == 0
+  retries: 3
+  delay: 30
+  environment:
+    KUBECONFIG: /home/ubuntu/.kube/config
+
+- name: Wait for Prometheus server to be ready
+  shell: >
+    kubectl wait --for=condition=Ready pod
+    -l app.kubernetes.io/name=prometheus
+    -n monitoring
+    --timeout=300s
+    --kubeconfig /home/ubuntu/.kube/config
+  retries: 5
+  delay: 30
+  register: prometheus_wait
+  changed_when: false
+
+# -----------------------------
+# ALERTMANAGER - standalone Deployment (no PVC, no StatefulSet)
+# -----------------------------
+
+- name: Deploy Alertmanager ConfigMap + Deployment + Service
+  shell: |
+    cat <<'EOF' | kubectl apply -f - --kubeconfig /home/ubuntu/.kube/config
+    apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: alertmanager-config
+      namespace: monitoring
+    data:
+      alertmanager.yml: |
+        global:
+          resolve_timeout: 5m
+          smtp_smarthost: 'smtp.gmail.com:587'
+          smtp_from: 'milouchi.iyed@gmail.com'
+          smtp_auth_username: 'milouchi.iyed@gmail.com'
+          smtp_auth_password: 'rnzkekkicstcfsed'
+          smtp_require_tls: true
+        route:
+          receiver: email-notifications
+          group_by: ['alertname', 'namespace']
+          group_wait: 30s
+          group_interval: 5m
+          repeat_interval: 4h
+          routes:
+            - match:
+                severity: critical
+              receiver: email-notifications
+              group_wait: 10s
+              repeat_interval: 1h
+        receivers:
+          - name: email-notifications
+            email_configs:
+              - to: 'milouchi.iyed@gmail.com'
+                send_resolved: true
+    ---
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: alertmanager
+      namespace: monitoring
+      labels:
+        app: alertmanager
+    spec:
+      replicas: 1
+      selector:
+        matchLabels:
+          app: alertmanager
+      template:
+        metadata:
+          labels:
+            app: alertmanager
+        spec:
+          containers:
+            - name: alertmanager
+              image: quay.io/prometheus/alertmanager:v0.31.0
+              args:
+                - --config.file=/etc/alertmanager/alertmanager.yml
+                - --storage.path=/tmp/alertmanager
+              ports:
+                - containerPort: 9093
+              resources:
+                requests:
+                  memory: 64Mi
+                limits:
+                  memory: 128Mi
+              volumeMounts:
+                - name: config
+                  mountPath: /etc/alertmanager
+          volumes:
+            - name: config
+              configMap:
+                name: alertmanager-config
+    ---
+    apiVersion: v1
+    kind: Service
+    metadata:
+      name: alertmanager
+      namespace: monitoring
+      labels:
+        app: alertmanager
+    spec:
+      selector:
+        app: alertmanager
+      ports:
+        - port: 9093
+          targetPort: 9093
+          protocol: TCP
+    EOF
+  changed_when: false
+
+- name: Wait for Alertmanager to be ready
+  shell: >
+    kubectl wait --for=condition=Ready pod
+    -l app=alertmanager
+    -n monitoring
+    --timeout=120s
+    --kubeconfig /home/ubuntu/.kube/config
+  retries: 5
+  delay: 10
+  register: alertmanager_wait
+  changed_when: false
+
+# -----------------------------
+# GRAFANA DASHBOARDS
+# -----------------------------
+
+- name: Create Grafana dashboards directory
+  file:
+    path: /tmp/grafana-dashboards
+    state: directory
+    mode: '0755'
+
+- name: Download official Grafana dashboards JSON
+  get_url:
+    url: "{{ item.url }}"
+    dest: "/tmp/grafana-dashboards/{{ item.file }}"
+    mode: "0644"
+  loop:
+    - { name: "node-exporter-full", file: "node-exporter-full.json", url: "https://grafana.com/api/dashboards/1860/revisions/1/download" }
+    - { name: "kubernetes-pods",    file: "kubernetes-pods.json",    url: "https://grafana.com/api/dashboards/15760/revisions/1/download" }
+  ignore_errors: true
+
+# -----------------------------
+# GRAFANA INSTALL
+# -----------------------------
+
+- name: Deploy Grafana with sidecars and SMTP enabled
+  command: >-
+    helm upgrade --install grafana grafana/grafana
+    --namespace monitoring
+    --create-namespace
+    --kubeconfig /home/ubuntu/.kube/config
+    --set adminPassword=admin123
+    --set persistence.enabled=false
+    --set service.type=ClusterIP
+    --set resources.requests.memory=128Mi
+    --set resources.limits.memory=256Mi
+    --set sidecar.datasources.enabled=true
+    --set sidecar.datasources.label=grafana_datasource
+    --set sidecar.dashboards.enabled=true
+    --set sidecar.dashboards.label=grafana_dashboard
+    --set sidecar.dashboards.path=/tmp/dashboards
+    --set grafana\.ini.smtp.enabled=true
+    --set grafana\.ini.smtp.host=smtp.gmail.com:587
+    --set grafana\.ini.smtp.user=milouchi.iyed@gmail.com
+    --set grafana\.ini.smtp.password=rnzkekkicstcfsed
+    --set grafana\.ini.smtp.from_address=milouchi.iyed@gmail.com
+    --set grafana\.ini.smtp.from_name=Grafana\ Alerts
+    --set grafana\.ini.smtp.startTLS_policy=Always
+    --wait
+    --timeout=10m
+  register: helm_grafana
+  changed_when: helm_grafana.rc == 0
+  retries: 3
+  delay: 30
+  environment:
+    KUBECONFIG: /home/ubuntu/.kube/config
+
+# -----------------------------
+# PROMETHEUS DATASOURCE CONFIGMAP
+# -----------------------------
+
+- name: Create Prometheus datasource ConfigMap for Grafana sidecar
+  shell: |
+    cat <<'EOF' | kubectl apply -f - --kubeconfig /home/ubuntu/.kube/config
+    apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: grafana-datasource-prometheus
+      namespace: monitoring
+      labels:
+        grafana_datasource: "1"
+    data:
+      datasource.yaml: |
+        apiVersion: 1
+        datasources:
+          - name: DS_PROMETHEUS
+            type: prometheus
+            access: proxy
+            url: http://prometheus-server.monitoring.svc:80
+            isDefault: true
+            jsonData:
+              timeInterval: 30s
+            version: 1
+            editable: false
+    EOF
+  changed_when: false
+
+- name: Label the datasource ConfigMap for sidecar
+  command: >
+    kubectl -n monitoring label configmap grafana-datasource-prometheus
+    grafana_datasource=1 --overwrite
+    --kubeconfig /home/ubuntu/.kube/config
+  changed_when: false
+
+# -----------------------------
+# DASHBOARD CONFIGMAPS
+# -----------------------------
+
+- name: Apply official dashboards as ConfigMaps
+  shell: |
+    kubectl -n monitoring create configmap {{ item.cm }} \
+      --from-file={{ item.file }}=/tmp/grafana-dashboards/{{ item.file }} \
+      --dry-run=client -o yaml | \
+    kubectl apply -f - --kubeconfig /home/ubuntu/.kube/config
+    kubectl -n monitoring label configmap {{ item.cm }} grafana_dashboard=1 --overwrite \
+      --kubeconfig /home/ubuntu/.kube/config
+  loop:
+    - { cm: "grafana-dashboard-node-exporter-full", file: "node-exporter-full.json" }
+    - { cm: "grafana-dashboard-kubernetes-pods",    file: "kubernetes-pods.json" }
+  changed_when: false
+  ignore_errors: true
+
+# -----------------------------
+# EXPOSE GRAFANA
+# -----------------------------
+
+- name: Create NodePort for Grafana (port 30000)
+  shell: |
+    cat <<'EOF' | kubectl apply -f - --kubeconfig /home/ubuntu/.kube/config
+    apiVersion: v1
+    kind: Service
+    metadata:
+      name: grafana-nodeport
+      namespace: monitoring
+    spec:
+      type: NodePort
+      selector:
+        app.kubernetes.io/name: grafana
+        app.kubernetes.io/instance: grafana
+      ports:
+        - port: 80
+          targetPort: 3000
+          nodePort: 30000
+          protocol: TCP
+    EOF
+  changed_when: false
+
+# -----------------------------
+# ALERT TEST
+# -----------------------------
+
+- name: Create test namespace
+  shell: >
+    kubectl create namespace test-alert
+    --dry-run=client -o yaml
+    --kubeconfig /home/ubuntu/.kube/config
+    | kubectl apply -f - --validate=false
+    --kubeconfig /home/ubuntu/.kube/config
+  changed_when: false
+  ignore_errors: true
+
+- name: Deploy failing pod to trigger PodFailed alert
+  shell: |
+    cat <<'EOF' | kubectl apply -f - --kubeconfig /home/ubuntu/.kube/config
+    apiVersion: v1
+    kind: Pod
+    metadata:
+      name: failing-pod-test
+      namespace: test-alert
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: failing-container
+        image: non-existent-image:invalid
+    EOF
+  changed_when: false
+
+- name: Wait for alert to evaluate (2 min)
+  pause:
+    seconds: 120
+
+- name: Check firing alerts in Prometheus
+  shell: |
+    kubectl -n monitoring port-forward svc/prometheus-server 9091:80 \
+      --kubeconfig /home/ubuntu/.kube/config >/dev/null 2>&1 &
+    PF_PID=$!
+    sleep 5
+    curl -s http://localhost:9091/api/v1/alerts \
+      | grep -o '"alertname":"[^"]*","[^}]*"state":"[^"]*"' \
+      | sed 's/"alertname":"//;s/",".*"state":"/  ->  /;s/"//g' \
+      || echo "Could not reach Prometheus"
+    kill $PF_PID 2>/dev/null
+  register: alert_check
+  changed_when: false
+
+- name: Check Alertmanager received alerts
+  shell: |
+    kubectl -n monitoring port-forward svc/alertmanager 9092:9093 \
+      --kubeconfig /home/ubuntu/.kube/config >/dev/null 2>&1 &
+    PF_PID=$!
+    sleep 5
+    curl -s http://localhost:9092/api/v2/alerts \
+      | grep -o '"alertname":"[^"]*"' \
+      | sort -u \
+      || echo "No active alerts in Alertmanager yet"
+    kill $PF_PID 2>/dev/null
+  register: alertmanager_check
+  changed_when: false
+
+- name: Alert test results
+  debug:
+    msg:
+      - "=============================================="
+      - "ALERT TEST RESULTS"
+      - "=============================================="
+      - "Prometheus  : {{ alert_check.stdout | default('no output') }}"
+      - "Alertmanager: {{ alertmanager_check.stdout | default('no output') }}"
+      - ""
+      - "Check inbox: milouchi.iyed@gmail.com (+ spam)"
+      - "Cleanup: kubectl delete pod failing-pod-test -n test-alert"
+      - "=============================================="
+# -----------------------------
+# K8SGPT OPERATOR INSTALL
+# -----------------------------
+
+# - name: Add K8sGPT Helm repo
+#   ansible.builtin.command: >
+#     helm repo add k8sgpt https://charts.k8sgpt.ai/ --force-update
+#   changed_when: false
+#   environment:
+#     KUBECONFIG: /home/ubuntu/.kube/config
+
+# - name: Update Helm repos (K8sGPT)
+#   ansible.builtin.command: helm repo update
+#   changed_when: false
+#   environment:
+#     KUBECONFIG: /home/ubuntu/.kube/config
+
+# - name: Deploy or upgrade K8sGPT Operator
+#   ansible.builtin.command: >-
+#     helm upgrade --install k8sgpt k8sgpt/k8sgpt-operator
+#     --namespace k8sgpt-operator-system
+#     --create-namespace
+#     --kubeconfig /home/ubuntu/.kube/config
+#     --set serviceMonitor.enabled=true
+#     --set grafanaDashboard.enabled=true
+#     --wait
+#     --timeout=5m
+#   register: helm_k8sgpt
+#   changed_when: helm_k8sgpt.rc == 0
+#   retries: 3
+#   delay: 30
+#   environment:
+#     KUBECONFIG: /home/ubuntu/.kube/config
+
+# - name: Create OpenAI secret for K8sGPT
+#   ansible.builtin.shell: |
+#     kubectl create secret generic k8sgpt-sample-secret \
+#       --from-literal=openai-api-key='sk-proj-...' \
+#       -n k8sgpt-operator-system \
+#       --dry-run=client -o yaml | \
+#     kubectl apply -f - --kubeconfig /home/ubuntu/.kube/config
+#   changed_when: false
+#   environment:
+#     KUBECONFIG: /home/ubuntu/.kube/config
+
+# - name: Deploy K8sGPT resource (enable AI + Log analyzer)
+#   ansible.builtin.shell: |
+#     cat <<'EOF' | kubectl apply -f - --kubeconfig /home/ubuntu/.kube/config
+#     apiVersion: core.k8sgpt.ai/v1alpha1
+#     kind: K8sGPT
+#     metadata:
+#       name: default
+#       namespace: k8sgpt-operator-system
+#     spec:
+#       ai:
+#         enabled: true
+#         model: gpt-4o-mini
+#         backend: openai
+#         secret:
+#           name: k8sgpt-sample-secret
+#           key: openai-api-key
+#       noCache: false
+#       repository: ghcr.io/k8sgpt-ai/k8sgpt
+#       version: v0.4.1
+#       filters:
+#         - Pod
+#         - Deployment
+#         - Service
+#         - ReplicaSet
+#         - Ingress
+#         - StatefulSet
+#         - Job
+#         - CronJob
+#         - Node
+#         - Log
+#         - HorizontalPodAutoscaler
+#         - NetworkPolicy
+#         - ConfigMap
+#         - Secret
+#     EOF
+#   changed_when: false
+#   environment:
+#     KUBECONFIG: /home/ubuntu/.kube/config
+
+# - name: Wait for K8sGPT pods to be Ready
+#   ansible.builtin.shell: >
+#     kubectl -n k8sgpt-operator-system wait --for=condition=Ready pod --all
+#     --timeout=180s --kubeconfig /home/ubuntu/.kube/config
+#   retries: 5
+#   delay: 15
+#   register: k8sgpt_wait
+#   changed_when: false
+#   environment:
+#     KUBECONFIG: /home/ubuntu/.kube/config
+
+# -----------------------------
+# FINAL SUMMARY
+# -----------------------------
+
+- name: Monitoring stack summary
+  debug:
+    msg:
+      - "=================================="
+      - "MONITORING STACK DEPLOYED"
+      - "=================================="
+      - ""
+      - "GRAFANA:"
+      - "  URL:   http://{{ ansible_host }}:30000"
+      - "  Login: admin / admin123"
+      - ""
+      - "PROMETHEUS:"
+      - "  kubectl -n monitoring port-forward svc/prometheus-server 9090:80"
+      - "  Then open: http://localhost:9090/alerts"
+      - ""
+      - "ALERTMANAGER:"
+      - "  kubectl -n monitoring port-forward svc/alertmanager 9093:9093"
+      - "  Then open: http://localhost:9093"
+      - "=================================="

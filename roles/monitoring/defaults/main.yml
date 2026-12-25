@@ -1,0 +1,4 @@
+---
+monitoring_namespace: monitoring
+monitoring_release_name: prometheus-stack
+grafana_admin_password: admin   # ← override via -e or group_vars

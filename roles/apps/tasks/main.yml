@@ -1,0 +1,59 @@
+---
+# roles/apps/tasks/main.yml - fully automated, tolerant version
+
+- name: Copy nginx manifest to master node (as ubuntu)
+  copy:
+    src: "{{ role_path }}/files/nginx-deploy.yml"
+    dest: /tmp/nginx-deploy.yml
+    mode: '0644'
+  become: false
+
+- name: Deploy nginx demo application using kubectl (explicit kubeconfig)
+  command: kubectl --kubeconfig=/home/ubuntu/.kube/config apply -f /tmp/nginx-deploy.yml
+  become: false
+  register: kubectl_apply
+  changed_when: "'created' in kubectl_apply.stdout or 'configured' in kubectl_apply.stdout"
+  failed_when: kubectl_apply.rc != 0 and 'already exists' not in (kubectl_apply.stderr | default(''))
+
+- name: Increase deployment progress deadline to 30 minutes (for slow CNI startup)
+  command: >-
+    kubectl --kubeconfig=/home/ubuntu/.kube/config patch deployment nginx-demo
+    --type=merge -p '{"spec":{"progressDeadlineSeconds":1800}}'
+  become: false
+  changed_when: false
+  ignore_errors: true   # safe if deployment doesn't exist yet
+
+- name: Wait for nginx deployment to be ready (up to 20 minutes total with retries)
+  command: kubectl --kubeconfig=/home/ubuntu/.kube/config rollout status deployment/nginx-demo --timeout=600s
+  become: false
+  register: rollout_status
+  changed_when: false
+  ignore_errors: true   # don't fail playbook if slow
+  retries: 20           # 20 × 60s = 20 minutes max wait
+  delay: 60
+
+- name: Show nginx deployment status after wait
+  command: kubectl --kubeconfig=/home/ubuntu/.kube/config get deployment nginx-demo -o wide
+  become: false
+  register: deploy_status
+  changed_when: false
+
+- name: Debug nginx deployment status
+  debug:
+    msg: "{{ deploy_status.stdout_lines }}"
+
+- name: Show nginx pods status
+  command: kubectl --kubeconfig=/home/ubuntu/.kube/config get pods -l app=nginx-demo -o wide
+  become: false
+  register: pods_status
+  changed_when: false
+
+- name: Debug nginx pods status
+  debug:
+    msg: "{{ pods_status.stdout_lines }}"
+
+- name: Clean up temporary manifest on master
+  file:
+    path: /tmp/nginx-deploy.yml
+    state: absent
+  become: false

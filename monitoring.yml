@@ -1,0 +1,27 @@
+---
+- name: Install Prometheus + Grafana (monitoring stack)
+  hosts: master
+  become: yes
+  pre_tasks:
+    - name: Wait for Calico networking to be ready
+      shell: kubectl get pods -n kube-system -l k8s-app=calico-node --field-selector=status.phase=Running --no-headers | wc -l
+      environment:
+        KUBECONFIG: /home/ubuntu/.kube/config
+      register: calico_ready
+      until: calico_ready.stdout | int >= 1
+      retries: 30
+      delay: 10
+      changed_when: false
+
+    - name: Verify all nodes are Ready
+      shell: kubectl get nodes --no-headers | grep -c Ready
+      environment:
+        KUBECONFIG: /home/ubuntu/.kube/config
+      register: nodes_ready
+      until: nodes_ready.stdout | int >= 1
+      retries: 10
+      delay: 15
+      changed_when: false
+
+  roles:
+    - monitoring

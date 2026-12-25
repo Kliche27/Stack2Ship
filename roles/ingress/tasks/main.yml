@@ -1,0 +1,56 @@
+- name: Install Nginx Ingress Controller (baremetal)
+  ansible.builtin.command: >
+    kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.10.1/deploy/static/provider/baremetal/deploy.yaml
+  become: false
+  environment:
+    KUBECONFIG: /home/ubuntu/.kube/config
+  register: ingress_install
+  changed_when: "'created' in ingress_install.stdout or 'configured' in ingress_install.stdout"
+  failed_when: ingress_install.rc != 0 and 'already exists' not in ingress_install.stderr | default('')
+
+- name: Wait for Nginx Ingress Controller pod to be ready
+  ansible.builtin.command: >
+    kubectl wait --namespace ingress-nginx
+    --for=condition=ready pod
+    --selector=app.kubernetes.io/component=controller
+    --timeout=120s
+  become: false
+  environment:
+    KUBECONFIG: /home/ubuntu/.kube/config
+  register: ingress_wait
+  changed_when: false
+  retries: 3
+  delay: 15
+
+- name: Copy nginx-ingress manifest (Service LoadBalancer + Ingress rule)
+  ansible.builtin.copy:
+    src: nginx-ingress.yaml
+    dest: /tmp/nginx-ingress.yaml
+    mode: '0644'
+  become: false
+
+- name: Apply nginx-ingress Service LoadBalancer + Ingress rule
+  ansible.builtin.command: kubectl apply -f /tmp/nginx-ingress.yaml
+  become: false
+  environment:
+    KUBECONFIG: /home/ubuntu/.kube/config
+  register: ingress_apply
+  changed_when: "'created' in ingress_apply.stdout or 'configured' in ingress_apply.stdout"
+
+- name: Wait for MetalLB to assign an IP to ingress-nginx-controller
+  ansible.builtin.command: >
+    kubectl get svc ingress-nginx-controller -n ingress-nginx
+    -o jsonpath='{.status.loadBalancer.ingress[0].ip}'
+  become: false
+  environment:
+    KUBECONFIG: /home/ubuntu/.kube/config
+  register: ingress_ip
+  until: ingress_ip.stdout != ""
+  retries: 12
+  delay: 10
+  changed_when: false
+
+- name: Show Ingress Controller IP assigned by MetalLB
+  ansible.builtin.debug:
+    msg: "✅ Ingress Controller IP : {{ ingress_ip.stdout }}"
+

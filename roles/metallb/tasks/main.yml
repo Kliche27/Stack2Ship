@@ -1,0 +1,51 @@
+- name: Install MetalLB manifests
+  ansible.builtin.command: >
+    kubectl apply -f https://raw.githubusercontent.com/metallb/metallb/v0.14.5/config/manifests/metallb-native.yaml
+  become: false
+  environment:
+    KUBECONFIG: /home/ubuntu/.kube/config
+  register: metallb_install
+  changed_when: "'created' in metallb_install.stdout or 'configured' in metallb_install.stdout"
+  failed_when: metallb_install.rc != 0 and 'already exists' not in metallb_install.stderr | default('')
+
+- name: Wait for MetalLB controller to be ready
+  ansible.builtin.command: >
+    kubectl wait --namespace metallb-system
+    --for=condition=ready pod
+    --selector=app=metallb,component=controller
+    --timeout=300s
+  become: false
+  environment:
+    KUBECONFIG: /home/ubuntu/.kube/config
+  register: metallb_wait
+  changed_when: false
+  retries: 3
+  delay: 15
+
+- name: Copy MetalLB IPAddressPool manifest
+  ansible.builtin.copy:
+    src: metallb.yaml
+    dest: /tmp/metallb.yaml
+    mode: '0644'
+  become: false
+
+- name: Apply MetalLB IPAddressPool and L2Advertisement
+  ansible.builtin.command: kubectl apply -f /tmp/metallb.yaml
+  become: false
+  environment:
+    KUBECONFIG: /home/ubuntu/.kube/config
+  register: metallb_pool
+  changed_when: "'created' in metallb_pool.stdout or 'configured' in metallb_pool.stdout"
+
+- name: Verify MetalLB IPAddressPool
+  ansible.builtin.command: kubectl get ipaddresspool -n metallb-system
+  become: false
+  environment:
+    KUBECONFIG: /home/ubuntu/.kube/config
+  register: metallb_pool_check
+  changed_when: false
+
+- name: Show MetalLB pool status
+  ansible.builtin.debug:
+    msg: "{{ metallb_pool_check.stdout }}"
+
